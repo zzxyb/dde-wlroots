@@ -125,6 +125,7 @@ static void client_unref(struct wlr_screencopy_v1_client *client) {
 		screencopy_damage_destroy(damage);
 	}
 
+	wl_list_remove(&client->link);
 	free(client);
 }
 
@@ -157,6 +158,16 @@ static void frame_destroy(struct wlr_screencopy_frame_v1 *frame) {
 
 static void frame_send_damage(struct wlr_screencopy_frame_v1 *frame) {
 	if (!frame->with_damage) {
+		return;
+	}
+
+	if (frame->client->manager->paused) {
+		zwlr_screencopy_frame_v1_send_damage(frame->resource, 0, 0, 0, 0);
+		struct screencopy_damage *damage =
+			screencopy_damage_find(frame->client, frame->output);
+		if (damage != NULL) {
+			pixman_region32_clear(&damage->damage);
+		}
 		return;
 	}
 
@@ -319,19 +330,21 @@ static void frame_handle_output_commit(struct wl_listener *listener,
 		goto err;
 	}
 
-	switch (frame->buffer_cap) {
-	case WLR_BUFFER_CAP_DMABUF:
-		if (!frame_dma_copy(frame, src_buffer)) {
-			goto err;
+	if (!frame->client->manager->paused) {
+		switch (frame->buffer_cap) {
+		case WLR_BUFFER_CAP_DMABUF:
+			if (!frame_dma_copy(frame, src_buffer)) {
+				goto err;
+			}
+			break;
+		case WLR_BUFFER_CAP_DATA_PTR:
+			if (!frame_shm_copy(frame, src_buffer)) {
+				goto err;
+			}
+			break;
+		default:
+			abort(); // unreachable
 		}
-		break;
-	case WLR_BUFFER_CAP_DATA_PTR:
-		if (!frame_shm_copy(frame, src_buffer)) {
-			goto err;
-		}
-		break;
-	default:
-		abort(); // unreachable
 	}
 
 	zwlr_screencopy_frame_v1_send_flags(frame->resource, 0);
@@ -436,16 +449,14 @@ static void frame_handle_copy(struct wl_client *wl_client,
 	wl_signal_add(&output->events.commit, &frame->output_commit);
 	frame->output_commit.notify = frame_handle_output_commit;
 
-	// Request a frame because we can't assume that the current front buffer is still usable. It may
-	// have been released already, and we shouldn't lock it here because compositors want to render
-	// into the least damaged buffer.
-	wlr_output_update_needs_frame(output);
-
 	wlr_output_lock_attach_render(output, true);
 	if (frame->overlay_cursor) {
 		wlr_output_lock_software_cursors(output, true);
 		frame->cursor_locked = true;
 	}
+
+	// The current front buffer may already have been released.
+	wlr_output_update_needs_frame(output);
 }
 
 static void frame_handle_copy_with_damage(struct wl_client *wl_client,
@@ -673,6 +684,7 @@ static void manager_bind(struct wl_client *wl_client, void *data,
 	client->ref = 1;
 	client->manager = manager;
 	wl_list_init(&client->damages);
+	wl_list_insert(&manager->clients, &client->link);
 
 	wl_resource_set_implementation(resource, &manager_impl, client,
 		manager_handle_resource_destroy);
@@ -694,6 +706,12 @@ static void screencopy_manager_v1_destroy(struct wlr_screencopy_manager_v1 *mana
 
 	assert(wl_list_empty(&manager->events.destroy.listener_list));
 
+	struct wlr_screencopy_v1_client *client, *tmp;
+	wl_list_for_each_safe(client, tmp, &manager->clients, link) {
+		wl_list_remove(&client->link);
+		wl_list_init(&client->link);
+	}
+
 	wl_list_remove(&manager->display_destroy.link);
 	if (destroy_global_safe) {
 		wlr_global_destroy_safe(manager->global);
@@ -706,6 +724,35 @@ static void screencopy_manager_v1_destroy(struct wlr_screencopy_manager_v1 *mana
 void wlr_screencopy_manager_v1_destroy(struct wlr_screencopy_manager_v1 *manager,
 		bool destroy_global_safe) {
 	screencopy_manager_v1_destroy(manager, destroy_global_safe);
+}
+
+void wlr_screencopy_manager_v1_set_paused(
+		struct wlr_screencopy_manager_v1 *manager, bool paused) {
+	if (manager->paused == paused) {
+		return;
+	}
+
+	manager->paused = paused;
+	if (paused) {
+		return;
+	}
+
+	struct wlr_screencopy_v1_client *client;
+	wl_list_for_each(client, &manager->clients, link) {
+		struct screencopy_damage *damage;
+		wl_list_for_each(damage, &client->damages, link) {
+			pixman_region32_clear(&damage->damage);
+			pixman_region32_union_rect(&damage->damage, &damage->damage, 0, 0,
+				damage->output->width, damage->output->height);
+		}
+	}
+
+	struct wlr_screencopy_frame_v1 *frame, *tmp;
+	wl_list_for_each_safe(frame, tmp, &manager->frames, link) {
+		if (frame->buffer != NULL) {
+			wlr_output_update_needs_frame(frame->output);
+		}
+	}
 }
 
 static void handle_display_destroy(struct wl_listener *listener, void *data) {
@@ -729,6 +776,7 @@ struct wlr_screencopy_manager_v1 *wlr_screencopy_manager_v1_create(
 		return NULL;
 	}
 	wl_list_init(&manager->frames);
+	wl_list_init(&manager->clients);
 
 	wl_signal_init(&manager->events.destroy);
 
