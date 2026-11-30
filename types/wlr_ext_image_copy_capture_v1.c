@@ -88,13 +88,22 @@ void wlr_ext_image_copy_capture_frame_v1_ready(struct wlr_ext_image_copy_capture
 		const struct timespec *presentation_time) {
 	assert(frame->capturing);
 
-	int rects_len = 0;
-	const pixman_box32_t *rects =
-		pixman_region32_rectangles(&frame->session->damage, &rects_len);
-	for (int i = 0; i < rects_len; i++) {
-		const pixman_box32_t *rect = &rects[i];
-		ext_image_copy_capture_frame_v1_send_damage(frame->resource,
-			rect->x1, rect->y1, rect->x2 - rect->x1, rect->y2 - rect->y1);
+	if (frame->session->manager->paused) {
+		ext_image_copy_capture_frame_v1_send_damage(frame->resource, 0, 0, 0, 0);
+		frame->session->damage_suppressed = true;
+	} else if (frame->session->damage_suppressed) {
+		ext_image_copy_capture_frame_v1_send_damage(frame->resource, 0, 0,
+			frame->buffer->width, frame->buffer->height);
+		frame->session->damage_suppressed = false;
+	} else {
+		int rects_len = 0;
+		const pixman_box32_t *rects =
+			pixman_region32_rectangles(&frame->session->damage, &rects_len);
+		for (int i = 0; i < rects_len; i++) {
+			const pixman_box32_t *rect = &rects[i];
+			ext_image_copy_capture_frame_v1_send_damage(frame->resource,
+				rect->x1, rect->y1, rect->x2 - rect->x1, rect->y2 - rect->y1);
+		}
 	}
 
 	pixman_region32_clear(&frame->session->damage);
@@ -162,6 +171,15 @@ bool wlr_ext_image_copy_capture_frame_v1_copy_buffer(struct wlr_ext_image_copy_c
 		wlr_ext_image_copy_capture_frame_v1_fail(frame,
 			EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
 		return false;
+	}
+
+	if (frame->session->manager->paused) {
+		return true;
+	}
+
+	if (frame->session->damage_suppressed) {
+		pixman_region32_union_rect(&frame->buffer_damage, &frame->buffer_damage,
+			0, 0, dst->width, dst->height);
 	}
 
 	bool ok = false;
@@ -486,6 +504,8 @@ static void session_create(struct wl_resource *parent_resource, uint32_t new_id,
 	wl_resource_set_user_data(session_resource, session);
 	session_send_constraints(session);
 
+	session->manager = manager;
+
 	wl_signal_init(&session->events.destroy);
 	wl_signal_emit_mutable(&manager->events.new_session, session);
 }
@@ -685,6 +705,11 @@ static void ext_image_copy_capture_manager_v1_destroy(
 void wlr_ext_image_copy_capture_manager_v1_destroy(
 		struct wlr_ext_image_copy_capture_manager_v1 *manager, bool destroy_global_safe) {
 	ext_image_copy_capture_manager_v1_destroy(manager, destroy_global_safe);
+}
+
+void wlr_ext_image_copy_capture_manager_v1_set_paused(
+		struct wlr_ext_image_copy_capture_manager_v1 *manager, bool paused) {
+	manager->paused = paused;
 }
 
 static void manager_handle_display_destroy(struct wl_listener *listener, void *data) {

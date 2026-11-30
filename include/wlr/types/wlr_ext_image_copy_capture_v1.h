@@ -26,6 +26,7 @@ struct wlr_ext_image_copy_capture_manager_v1 {
 
 	struct {
 		struct wl_listener display_destroy;
+		bool paused;
 	} WLR_PRIVATE;
 };
 
@@ -39,11 +40,13 @@ struct wlr_ext_image_copy_capture_session_v1 {
 	} events;
 
 	struct {
+		struct wlr_ext_image_copy_capture_manager_v1 *manager;
 		struct wl_listener source_destroy;
 		struct wl_listener source_constraints_update;
 		struct wl_listener source_frame;
 
 		pixman_region32_t damage;
+		bool damage_suppressed;
 	} WLR_PRIVATE;
 };
 
@@ -79,6 +82,16 @@ void wlr_ext_image_copy_capture_manager_v1_destroy(
 	struct wlr_ext_image_copy_capture_manager_v1 *manager, bool destroy_global_safe);
 
 /**
+ * Report an empty damage rectangle for captured frames while paused.
+ *
+ * While paused, frames are acknowledged without writing to client buffers.
+ * After resuming, a session that reported empty damage while paused copies
+ * and reports full damage on its next captured frame.
+ */
+void wlr_ext_image_copy_capture_manager_v1_set_paused(
+	struct wlr_ext_image_copy_capture_manager_v1 *manager, bool paused);
+
+/**
  * Notify the client that the frame is ready.
  *
  * This function destroys the frame.
@@ -94,6 +107,8 @@ void wlr_ext_image_copy_capture_frame_v1_fail(struct wlr_ext_image_copy_capture_
 	enum ext_image_copy_capture_frame_v1_failure_reason reason);
 /**
  * Copy a struct wlr_buffer into the client-provided buffer for the frame.
+ * For a paused capture, return success without writing to the buffer if its
+ * dimensions match the source.
  */
 bool wlr_ext_image_copy_capture_frame_v1_copy_buffer(struct wlr_ext_image_copy_capture_frame_v1 *frame,
 	struct wlr_buffer *src, struct wlr_renderer *renderer);
